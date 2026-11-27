@@ -1,7 +1,4 @@
 /* Gandi 3.0 多版本导出插件（原型）· 由 build.mjs 生成，勿直接编辑 */
-// ---- extension.js（内嵌，供「加载多版本管理扩展」开关使用）----
-window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原型）\n *\n * 只有一块 C 型积木：「对于 [版本] 中可用」。\n * 版本用逗号分隔，例如「完美版,兼容版」。\n * 运行时的当前版本从全局变量 __当前版本 读；没有这个变量或值为空时，一律执行（方便直接打开源作品）。\n *\n * 导出时由插件按版本裁剪，这个扩展本身不参与导出后的作品。\n */\n(function (Scratch) {\n    'use strict';\n\n    const VERSION_VARIABLE = '__当前版本';\n\n    function parse(raw) {\n        return String(raw == null ? '' : raw)\n            .split(/[,，、]/)\n            .map(item => item.trim())\n            .filter(Boolean);\n    }\n\n    class MultiVersion {\n        getInfo() {\n            return {\n                id: 'multiVersion',\n                name: '多版本管理',\n                color1: '#5C6BC0',\n                color2: '#4A58A8',\n                color3: '#3F4B8F',\n                blocks: [\n                    {\n                        opcode: 'forVersions',\n                        blockType: Scratch.BlockType.CONDITIONAL,\n                        text: '对于 [VERSIONS] 中可用',\n                        arguments: {\n                            VERSIONS: {\n                                type: Scratch.ArgumentType.STRING,\n                                defaultValue: '完美版,兼容版'\n                            }\n                        }\n                    }\n                ]\n            };\n        }\n\n        forVersions(args, util) {\n            const versions = parse(args.VERSIONS);\n            let current = '';\n            try {\n                const variable = util.target.lookupVariableByNameAndType(VERSION_VARIABLE, '');\n                current = variable ? String(variable.value == null ? '' : variable.value).trim() : '';\n            } catch (error) {\n                current = '';\n            }\n            if (!current || versions.includes(current)) {\n                util.startBranch(1, false);\n            }\n        }\n    }\n\n    Scratch.extensions.register(new MultiVersion());\n})(Scratch);\n";
-
 // ---- src/zip.js ----
 /*
  * 最小 zip 读写器：只处理 sb3 用得到的 stored / deflate-raw。
@@ -565,7 +562,7 @@ window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原
     const VERSION_VARIABLE = '__当前版本';
     const LIST_VARIABLE = '__版本';
     const EXTENSION_ID = 'multiVersion';
-    const EXTENSION_SOURCE = window.__MV_EXTENSION_SOURCE || '';
+    const DEFAULT_EXTENSION_URL = 'https://y-yzbt.github.io/gandi3-ext/extension.js';
     const encoder = new TextEncoder();
 
     function download(bytes, filename) {
@@ -658,125 +655,47 @@ window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原
         } catch (error) { /* 同上 */ }
     }
 
-    function injectScript(url) {
-        return new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = url;
-            script.onload = () => resolve();
-            script.onerror = () => reject(new Error('脚本被拦下了（页面可能不允许 blob: 脚本）'));
-            document.head.appendChild(script);
-        });
-    }
-
     /*
-     * 用 blob 脚本把内嵌的扩展注册进页面。
-     * 关键：Gandi 只允许在「加载扩展的过程中」调 extensions.register，
-     * 直接插一个 <script> 会报 all extensions.register too late，
-     * 所以优先走编辑器自己的 extensionManager.loadExtensionURL。
-     */
-    // 把内嵌源码变成一个自包含的 data: URL（不依赖任何服务器）
-    function dataUrl(source) {
-        const bytes = new TextEncoder().encode(source);
-        let binary = '';
-        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-        return 'data:text/javascript;base64,' + btoa(binary);
-    }
-
-    /*
-     * 把内嵌的扩展注册进页面。
-     * Gandi 只认它认识的地址：blob 会被拒（Extension not found），http(s) 和 data 可以试。
+     * 扩展放在 GitHub Pages 上，插件只负责调用编辑器自己的加载入口。
+     * 不能直接插 <script>：Gandi 只允许在它自己的加载流程里 extensions.register。
      */
     async function loadExtension(ctx) {
         if (extensionLoaded(ctx)) return false;
-        if (!EXTENSION_SOURCE) throw new Error('插件里没有内嵌扩展源码');
 
-        const url = URL.createObjectURL(new Blob([EXTENSION_SOURCE], { type: 'text/javascript' }));
         const manager = ctx.vm && ctx.vm.extensionManager;
-        const editorExtensions = ctx.editor && ctx.editor.extensions;
-        const attempts = [];
-        let lastError = null;
-
-        const succeed = () => {
-            URL.revokeObjectURL(url);
-            window.__mvExtensionLoaded = true;
-            refreshToolbox(ctx);
-            return true;
-        };
-
-        const tryURL = async (label, target) => {
-            if (!target || !manager || typeof manager.loadExtensionURL !== 'function') return false;
-            try {
-                await manager.loadExtensionURL(target);
-                if (extensionLoaded(ctx)) return true;
-                attempts.push(label + '：走完但积木没注册上');
-            } catch (error) {
-                lastError = error;
-                attempts.push(label + '：' + (error && error.message ? error.message : error));
-                console.warn('[多版本导出] ' + label + ' 失败', error);
-            }
-            return false;
-        };
-
-        // 路线 0：用户配过扩展网址
-        const configured = String(ctx.settings.get('extensionUrl', '') || '').trim();
-        if (configured && await tryURL('网址加载', configured)) return succeed();
-
-        // 路线 1：内嵌源码 → data URL（自包含，不需要服务器）
-        if (await tryURL('内嵌 data URL', dataUrl(EXTENSION_SOURCE))) return succeed();
-
-        // 路线 2：编辑器自己的安装入口
-        if (editorExtensions && typeof editorExtensions.install === 'function') {
-            try {
-                await editorExtensions.install(EXTENSION_ID, url);
-                if (extensionLoaded(ctx)) return succeed();
-                attempts.push('install：走完但积木没注册上');
-            } catch (error) {
-                lastError = error;
-                attempts.push('install：' + (error && error.message ? error.message : error));
-                console.warn('[多版本导出] extensions.install 失败', error);
-            }
+        if (!manager || typeof manager.loadExtensionURL !== 'function') {
+            throw new Error('这个编辑器没有提供 loadExtensionURL，装不了扩展');
         }
 
-        // 路线 2：走扩展管理器的加载流程，它会先把「加载中」状态打开
-        if (manager && typeof manager.loadExtensionURL === 'function') {
+        // 先试设置里的地址，失败再退回默认地址（比如旧配置还指着已经关掉的本地服务）
+        const configured = String(ctx.settings.get('extensionUrl', '') || '').trim();
+        const candidates = [...new Set([configured, DEFAULT_EXTENSION_URL].filter(Boolean))];
+        const failures = [];
+
+        for (const url of candidates) {
             try {
                 await manager.loadExtensionURL(url);
-                if (extensionLoaded(ctx)) return succeed();
-                attempts.push('loadExtensionURL：走完但积木没注册上');
             } catch (error) {
-                lastError = error;
-                attempts.push('loadExtensionURL：' + (error && error.message ? error.message : error));
-                console.warn('[多版本导出] loadExtensionURL 失败', error);
+                failures.push(url + '：' + (error && error.message ? error.message : error));
+                console.warn('[多版本导出] 从 ' + url + ' 加载失败', error);
+                continue;
             }
+
+            if (!extensionLoaded(ctx)) {
+                failures.push(url + '：地址能打开，但扩展没注册上');
+                continue;
+            }
+
+            window.__mvExtensionLoaded = true;
+            refreshToolbox(ctx);
+            if (url === DEFAULT_EXTENSION_URL && configured && configured !== url) {
+                console.info('[多版本导出] 设置里的地址不可用，已改用默认地址');
+            }
+            return true;
         }
 
-        // 路线 3：临时打开管理器上的「加载中」标记，再注入脚本（碰内部字段，取不到就跳过）
-        const saved = [];
-        try {
-            if (manager) {
-                for (const key of ['_loadingExtension', '_isLoadingExtension', '_extensionLoading']) {
-                    if (key in manager) {
-                        saved.push([key, manager[key]]);
-                        manager[key] = true;
-                    }
-                }
-            }
-            await injectScript(url);
-        } catch (error) {
-            lastError = error;
-            attempts.push('脚本注入：' + (error && error.message ? error.message : error));
-        } finally {
-            if (manager) {
-                for (const [key, value] of saved) manager[key] = value;
-            }
-        }
-
-        if (extensionLoaded(ctx)) return succeed();
-
-        URL.revokeObjectURL(url);
-        window.__mvExtensionLoaded = false;
-        console.error('[多版本导出] 三条路都没成功：', attempts, lastError);
-        throw new Error('扩展没注册上（' + attempts.join('；') + '）。把 extension.js 放到一个网址，填进设置里的「扩展网址」，之后就会自动加载');
+        console.error('[多版本导出] 扩展加载失败：', failures);
+        throw new Error('扩展加载失败：\n' + failures.join('\n'));
     }
 
     function unloadExtension(ctx) {
@@ -838,7 +757,7 @@ window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原
                 pure: ctx.settings.get('pure', '兼容版'),
                 prefix: ctx.settings.get('prefix', '作品'),
                 loadExtension: ctx.settings.get('loadExtension', true),
-                extensionUrl: ctx.settings.get('extensionUrl', ''),
+                extensionUrl: ctx.settings.get('extensionUrl', DEFAULT_EXTENSION_URL),
                 source: '面板草稿',
                 busy: false
             };
@@ -881,15 +800,15 @@ window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原
                 {
                     key: 'loadExtension',
                     label: '加载多版本管理扩展',
-                    hint: '打开编辑器时自动加载「多版本管理」。内嵌方式被浏览器挡下时，用下面的扩展网址',
+                    hint: '打开编辑器时从下面的地址自动加载「多版本管理」',
                     type: 'switch',
                     value: state.loadExtension,
                     onChange: value => { applyExtension(value); }
                 },
                 {
                     key: 'extensionUrl',
-                    label: '扩展网址（可选）',
-                    hint: '把 extension.js 放到任意 https 地址后填在这里，每次开编辑器会自动加载它',
+                    label: '扩展地址',
+                    hint: '默认指向 GitHub Pages 上的 extension.js；换地址时改这里',
                     type: 'text',
                     value: state.extensionUrl
                 },
@@ -1181,10 +1100,32 @@ window.__MV_EXTENSION_SOURCE = "/*\n * 多版本管理 · Gandi 3.0 扩展（原
                 return () => {};
             });
 
-            // 开关默认开着：插件一装上就把扩展注册进编辑器，积木栏立刻多出「多版本管理」
-            if (state.loadExtension) applyExtension(true);
+            // 开关默认开着：插件装上后自动加载扩展。
+            // 插件 setup 往往早于编辑器就绪，第一次多半加载不了，所以带退避重试。
+            let autoLoadTimer = null;
+            let autoTries = 0;
 
-            return () => {};
+            function autoLoad() {
+                autoLoadTimer = null;
+                if (!state.loadExtension || extensionLoaded(ctx)) return;
+                loadExtension(ctx)
+                    .then(loaded => {
+                        autoTries = 0;
+                        if (loaded) console.info('[多版本导出] 扩展已自动加载');
+                    })
+                    .catch(error => {
+                        autoTries++;
+                        lastExtensionError = String(error && error.message ? error.message : error);
+                        console.warn('[多版本导出] 自动加载第 ' + autoTries + ' 次没成功', error);
+                        if (autoTries < 8) autoLoadTimer = setTimeout(autoLoad, 800 + autoTries * 700);
+                    });
+            }
+
+            if (state.loadExtension) autoLoadTimer = setTimeout(autoLoad, 500);
+
+            return () => {
+                if (autoLoadTimer) clearTimeout(autoLoadTimer);
+            };
         }
     };
 })();
