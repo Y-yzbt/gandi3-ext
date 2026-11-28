@@ -198,29 +198,54 @@
     }
 
     /*
-     * 版本参数可能落在两个地方，取决于扩展把 VERSIONS 声明成
-     * 字段（下拉菜单）还是文本参数（输入）：
-     *   fields.VERSIONS = ["完美版,兼容版", null]
-     *   inputs.VERSIONS = [1, [10, "完美版"]]
-     * 文本参数里被拖进积木时（[3, "blockId", ...]）版本名就不是静态的了，
-     * 这种情况返回 dynamic，由调用方中止导出，而不是猜一个。
+     * 版本参数有三种序列化形态，按新到旧：
+     *   1. 可扩展参数（当前）：inputs.VERSION1 / VERSION2 …，每格一个版本名
+     *   2. 单个文本参数：inputs.VERSIONS = [1, [10, "完美版,兼容版"]]
+     *   3. 下拉字段：fields.VERSIONS = ["完美版,兼容版", null]
+     * 某格被拖进 reporter（[3, "blockId", ...]）时版本名不是静态的，
+     * 返回 dynamic，由调用方中止导出，而不是猜一个。
      */
+    function readSlotValue(slot, blocks) {
+        if (!Array.isArray(slot)) return { value: null, dynamic: true };
+        const head = slot[1];
+        if (typeof head === 'string') {
+            const shadow = blocks[head];
+            const text = shadow && shadow.fields && shadow.fields.TEXT;
+            if (text) return { value: text[0], dynamic: false };
+            return { value: null, dynamic: true };
+        }
+        if (Array.isArray(head)) return { value: head[1], dynamic: false };
+        return { value: null, dynamic: true };
+    }
+
     function versionsOf(block, blocks) {
+        const inputs = block.inputs || {};
+
+        // 1. 可扩展参数：VERSION1, VERSION2, …
+        const slots = Object.keys(inputs).filter(key => /^VERSION\d+$/.test(key));
+        if (slots.length) {
+            const versions = [];
+            let dynamic = false;
+            for (const key of slots) {
+                const read = readSlotValue(inputs[key], blocks);
+                if (read.dynamic) dynamic = true;
+                else versions.push(...parseVersions(read.value));
+            }
+            return { versions, dynamic };
+        }
+
+        // 3. 下拉字段（最老）
         if (block.fields && block.fields[FIELD]) {
             return { versions: parseVersions(block.fields[FIELD][0]), dynamic: false };
         }
-        const input = block.inputs && block.inputs[FIELD];
-        if (!input) return { versions: [], dynamic: false };
 
-        const slot = input[1];
-        if (typeof slot === 'string') {
-            const shadow = blocks[slot];
-            const text = shadow && shadow.fields && shadow.fields.TEXT;
-            if (text) return { versions: parseVersions(text[0]), dynamic: false };
-            return { versions: [], dynamic: true };
+        // 2. 单个文本参数
+        if (inputs[FIELD]) {
+            const read = readSlotValue(inputs[FIELD], blocks);
+            return { versions: parseVersions(read.value), dynamic: read.dynamic };
         }
-        if (Array.isArray(slot)) return { versions: parseVersions(slot[1]), dynamic: false };
-        return { versions: [], dynamic: true };
+
+        return { versions: [], dynamic: false };
     }
 
     function clone(value) {
@@ -462,6 +487,42 @@
         return usage;
     }
 
+    // ---- 版本数据存在舞台注释里 ----
+    const VERSION_LINE = '版本：';
+    const VERSION_MARKER = '_mvconfig_';
+
+    function formatVersionComment(names) {
+        return '多版本管理配置\n' +
+            '可以移动、缩放和最小化这条注释，但请勿手动修改。删除这条注释即可清除版本数据。\n' +
+            JSON.stringify({ versions: names }) + ' // ' + VERSION_MARKER;
+    }
+
+    function parseVersionComment(text) {
+        const lines = String(text == null ? '' : text).split(/\r?\n/);
+
+        // 新格式：末行是 {"versions":[...]} // _mvconfig_
+        const marked = lines.find(item => item.includes('// ' + VERSION_MARKER));
+        if (marked) {
+            try {
+                const json = marked.slice(0, marked.indexOf('// ' + VERSION_MARKER)).trim();
+                const data = JSON.parse(json);
+                const versions = Array.isArray(data) ? data : data.versions;
+                if (Array.isArray(versions)) {
+                    return versions.map(item => String(item).trim()).filter(Boolean);
+                }
+                if (typeof versions === 'string') return parseVersions(versions);
+            } catch (error) {
+                console.warn('[多版本导出] 版本注释里的 JSON 解析失败', error);
+            }
+            return [];
+        }
+
+        // 旧格式：版本：完美版，兼容版
+        const line = lines.find(item => item.trim().startsWith(VERSION_LINE));
+        if (!line) return [];
+        return parseVersions(line.slice(line.indexOf(VERSION_LINE) + VERSION_LINE.length));
+    }
+
     // 结构自检：下载前跑一遍，有错就不产出文件
     function validateProject(project) {
         const errors = [];
@@ -541,7 +602,7 @@
             .sort();
     }
 
-    const api = { EXT_ID, OPCODE, FIELD, parseVersions, versionsOf, transformProject, validateProject, topLevelStacks, extensionUsage };
+    const api = { EXT_ID, OPCODE, FIELD, parseVersions, versionsOf, transformProject, validateProject, topLevelStacks, extensionUsage, formatVersionComment, parseVersionComment };
     root.MVTransform = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
@@ -552,7 +613,7 @@
  * 依赖同目录内联的 MVZip 与 MVTransform（build.mjs 会把三份拼成一个文件）。
  *
  * 三个功能：
- *   1. 版本列表可以从作品里的列表变量 __版本 读，也能写回去
+ *   1. 版本列表存在舞台的一条注释里，插件读它、也能写回去
  *   2. 一次导出所有版本：外层 zip 里放 N 个 sb3 + versions.json + 源作品
  *   3. 标为「纯原版」的版本，导出后若还带扩展积木就拒绝产出
  */
@@ -581,33 +642,339 @@
         return String(name).replace(/[\\/:*?"<>|]/g, '_').trim() || '未命名';
     }
 
-    function lookup(ctx, name, type) {
-        const stage = ctx.vm.runtime.getTargetForStage();
-        return stage ? stage.lookupVariableByNameAndType(name, type) : null;
-    }
+    // 短 id：实测长 id（23 字符）写进 target 后 Blockly 不收，TurboWarp 的配置注释也用短 id
+    const VERSION_COMMENT_ID = 'mvver';
 
-    function readVersionList(ctx) {
+    function stageTarget(ctx) {
         try {
-            const variable = lookup(ctx, LIST_VARIABLE, 'list');
-            if (!variable || !Array.isArray(variable.value)) return null;
-            return variable.value.map(item => String(item)).filter(Boolean);
+            return ctx.vm.runtime.getTargetForStage();
         } catch (error) {
-            console.warn('[多版本导出] 读取 ' + LIST_VARIABLE + ' 失败', error);
             return null;
         }
     }
 
-    function writeVersionList(ctx, names) {
-        const stage = ctx.vm.runtime.getTargetForStage();
-        if (!stage) throw new Error('找不到舞台，无法写入版本列表');
-        let variable = stage.lookupVariableByNameAndType(LIST_VARIABLE, 'list');
-        if (!variable) {
-            stage.createVariable('__versionList', LIST_VARIABLE, 'list');
-            variable = stage.lookupVariableByNameAndType(LIST_VARIABLE, 'list');
-            if (ctx.vm.emitWorkspaceUpdate) ctx.vm.emitWorkspaceUpdate();
+    // 版本数据放在舞台的一条浮动注释里：跟着作品走、人也能直接看和改
+    function findVersionComment(stage) {
+        const comments = stage && stage.comments;
+        if (!comments) return null;
+        for (const id of Object.keys(comments)) {
+            const comment = comments[id];
+            if (!comment || comment.blockId) continue;
+            if (typeof comment.text === 'string' &&
+                (comment.text.includes('_mvconfig_') || comment.text.includes('版本：'))) return comment;
         }
-        if (!variable) throw new Error('创建列表 ' + LIST_VARIABLE + ' 失败');
-        variable.value = names.slice();
+        return null;
+    }
+
+    function readVersionList(ctx) {
+        try {
+            const stage = stageTarget(ctx);
+            const comment = findVersionComment(stage);
+            if (comment) {
+                const list = MVTransform.parseVersionComment(comment.text);
+                if (list.length) return list;
+            }
+            // 兼容旧版：早先把版本放在列表变量 __版本 里
+            const legacy = stage && typeof stage.lookupVariableByNameAndType === 'function'
+                ? stage.lookupVariableByNameAndType(LIST_VARIABLE, 'list')
+                : null;
+            if (legacy && Array.isArray(legacy.value)) {
+                const list = legacy.value.map(item => String(item)).filter(Boolean);
+                if (list.length) return list;
+            }
+        } catch (error) {
+            console.warn('[多版本导出] 读取版本注释失败', error);
+        }
+        return null;
+    }
+
+    function commentObject(id, text, existing) {
+        return {
+            id,
+            blockId: null,
+            x: existing && typeof existing.x === 'number' ? existing.x : 20,
+            y: existing && typeof existing.y === 'number' ? existing.y : 20,
+            width: existing && typeof existing.width === 'number' ? existing.width : 360,
+            height: existing && typeof existing.height === 'number' ? existing.height : 130,
+            minimized: false,
+            text
+        };
+    }
+
+    /*
+     * createComment 的参数顺序各宿主不一样（踩过一次 text 变成 "20"）。
+     * 这里读函数签名找到 text 的位置，按名传参；验证写进去的确实是文本才算成功。
+     */
+    function createCommentByApi(stage, id, text) {
+        if (typeof stage.createComment !== 'function') return null;
+
+        let names = null;
+        try {
+            const source = Function.prototype.toString.call(stage.createComment);
+            const match = source.match(/\(([^)]*)\)/);
+            if (match) {
+                names = match[1].split(',')
+                    .map(part => part.trim().split('=')[0].trim())
+                    .filter(Boolean);
+            }
+        } catch (error) {
+            console.warn('[多版本导出] 读 createComment 签名失败', error);
+        }
+        if (!names || names.indexOf('text') < 0) return null;
+
+        const geometry = { id, blockId: null, x: 20, y: 20, width: 360, height: 130, minimized: false, text };
+        const args = names.map(name => Object.prototype.hasOwnProperty.call(geometry, name) ? geometry[name] : undefined);
+        try {
+            stage.createComment.apply(stage, args);
+            const written = stage.comments && stage.comments[id];
+            if (written && String(written.text) === text) return 'api(' + names.join(',') + ')';
+        } catch (error) {
+            console.warn('[多版本导出] createComment 调用失败', error);
+        }
+        return null;
+    }
+
+    function writeVersionList(ctx, names) {
+        const stage = stageTarget(ctx);
+        if (!stage) throw new Error('找不到舞台，写不了版本注释');
+
+        const text = MVTransform.formatVersionComment(names);
+
+        // 舞台工作区没打开就不写：写了也不会显示，只会在存盘重载后才出现
+        const currentWorkspaces = ctx.editor.workspaces && typeof ctx.editor.workspaces.list === 'function'
+            ? ctx.editor.workspaces.list() : [];
+        if (!currentWorkspaces.some(item => item.targetId === stage.id && item.workspace)) {
+            throw new Error('请先点右侧角色树里的「舞台」，打开舞台工作区，再点「写回舞台注释」');
+        }
+
+        // 先删掉 VM 里所有旧的版本注释，避免和新的重复
+        if (stage.comments) {
+            for (const key of Object.keys(stage.comments)) {
+                if (isVersionCommentText(commentTextOf(stage.comments[key]))) delete stage.comments[key];
+            }
+        }
+
+        let method = 'workspace-xml';
+        if (!writeWorkspaceComment(ctx, stage, text)) {
+            const id = VERSION_COMMENT_ID;
+            method = createCommentByApi(stage, id, text);
+            if (!method) {
+                if (!stage.comments) stage.comments = {};
+                stage.comments[id] = commentObject(id, text, null);
+                method = 'direct';
+            }
+        }
+        console.info('[多版本导出] 版本注释写入方式：' + method);
+
+        // 重画工作区：注释要显示出来，积木上的动态菜单也要重算
+        try {
+            if (typeof ctx.vm.emitWorkspaceUpdate === 'function') ctx.vm.emitWorkspaceUpdate();
+            else if (typeof ctx.vm.emit === 'function') ctx.vm.emit('workspaceUpdate');
+        } catch (error) {
+            console.warn('[多版本导出] 刷新工作区失败（注释已经写入）', error);
+        }
+        try {
+            if (ctx.vm.runtime && typeof ctx.vm.runtime.emit === 'function') {
+                ctx.vm.runtime.emit('WORKSPACE_UPDATE_NEEDED');
+                ctx.vm.runtime.emit('TOOLBOX_EXTENSIONS_NEED_UPDATE');
+            }
+        } catch (error) { /* 宿主不认这个事件 */ }
+
+        console.info('[多版本导出] 注释写入后状态', {
+            target: stage.getName && stage.getName(),
+            comment: findVersionComment(stage),
+            workspaceCount: (ctx.editor.workspaces && ctx.editor.workspaces.list && ctx.editor.workspaces.list().length) || 'n/a'
+        });
+
+        // 诊断：把每个工作区里跟注释有关的方法列出来，下一步就知道该走哪条 Blockly 接口
+        try {
+            const list = ctx.editor.workspaces && typeof ctx.editor.workspaces.list === 'function'
+                ? ctx.editor.workspaces.list() : [];
+            console.info('[多版本导出] 工作区注释接口', list.map(item => ({
+                targetId: item.targetId,
+                isStage: item.targetId === stage.id,
+                methods: commentMethodsOf(item.workspace),
+                refreshMethods: commentMethodsOf(item.workspace, /refresh|rebuild|sync|reload|render/i)
+            })));
+        } catch (error) {
+            console.warn('[多版本导出] 列工作区失败', error);
+        }
+    }
+
+    function commentMethodsOf(workspace, pattern) {
+        const matcher = pattern || /comment/i;
+        const names = new Set();
+        let cursor = workspace;
+        while (cursor && names.size < 200) {
+            for (const name of Object.getOwnPropertyNames(cursor)) {
+                if (matcher.test(name)) names.add(name);
+            }
+            cursor = Object.getPrototypeOf(cursor);
+        }
+        return Array.from(names);
+    }
+
+    function commentTextOf(comment) {
+        if (!comment) return '';
+        const candidates = [
+            typeof comment.getText === 'function' ? comment.getText() : null,
+            typeof comment.getValue === 'function' ? comment.getValue() : null,
+            comment.text_,
+            typeof comment.text === 'string' ? comment.text : null,
+            comment.text && typeof comment.text.getText === 'function' ? comment.text.getText() : null,
+            comment.text && typeof comment.text.getValue === 'function' ? comment.text.getValue() : null,
+            comment.text && comment.text.text_
+        ];
+        for (const value of candidates) {
+            if (typeof value === 'string' && value) return value;
+        }
+        return '';
+    }
+
+    function isVersionCommentText(text) {
+        return text.includes('_mvconfig_') || text.includes('版本：');
+    }
+
+    // 工作区里所有版本注释（重复写入时可能不止一条）
+    function findWorkspaceComments(ws, stage) {
+        if (!ws) return [];
+
+        let list = [];
+        try {
+            list = typeof ws.getTopComments === 'function' ? ws.getTopComments() : [];
+        } catch (error) { list = []; }
+        if (!list || !list.length) list = Array.from(ws.topComments_ || []);
+        if (!list.length && ws.commentDB_) list = Object.values(ws.commentDB_);
+
+        // getTopComments 可能返回的是 id
+        list = list.map(item => (typeof item === 'string' && ws.commentDB_) ? ws.commentDB_[item] : item).filter(Boolean);
+
+        // 再按 VM 里记着的 id 找一遍
+        if (stage && stage.comments && typeof ws.getCommentById === 'function') {
+            for (const id of Object.keys(stage.comments)) {
+                try {
+                    const found = ws.getCommentById(id);
+                    if (found) list.push(found);
+                } catch (error) { /* 没有这条 */ }
+            }
+        }
+
+        const seen = new Set();
+        return list.filter(item => {
+            if (seen.has(item)) return false;
+            seen.add(item);
+            return isVersionCommentText(commentTextOf(item));
+        });
+    }
+
+    function escapeXml(text) {
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&apos;');
+    }
+
+    /*
+     * 实测 Gandi 的 Blockly 工作区有 createComment_ / addTopComment / getTopComments，
+     * 没有公开的 createComment。先试 addTopComment，再退回 XML 插入。
+     */
+    function writeWorkspaceComment(ctx, stage, text) {
+        const list = ctx.editor.workspaces && typeof ctx.editor.workspaces.list === 'function'
+            ? ctx.editor.workspaces.list() : [];
+
+        for (const item of list) {
+            if (item.targetId !== stage.id || !item.workspace) continue;
+            const ws = item.workspace;
+
+            // 已有就原地更新并清掉多余的，保证舞台上只有一条
+            const existingList = findWorkspaceComments(ws, stage);
+            console.info('[多版本导出] 工作区现有版本注释数', existingList.length,
+                existingList.map(item => commentTextOf(item).slice(0, 40)));
+            if (existingList.length) {
+                const keep = existingList[0];
+                if (typeof keep.setText === 'function') keep.setText(text);
+                else if (keep.text && typeof keep.text.setText === 'function') keep.text.setText(text);
+                else keep.text = text;
+
+                for (const duplicate of existingList.slice(1)) {
+                    try {
+                        if (typeof ws.removeTopComment === 'function') ws.removeTopComment(duplicate);
+                        else {
+                            const index = (ws.topComments_ || []).indexOf(duplicate);
+                            if (index >= 0) ws.topComments_.splice(index, 1);
+                        }
+                    } catch (error) {
+                        console.warn('[多版本导出] 删多余注释失败', error);
+                    }
+                }
+
+                const id = keep.id || (typeof keep.getId === 'function' ? keep.getId() : VERSION_COMMENT_ID);
+                if (!stage.comments) stage.comments = {};
+                for (const key of Object.keys(stage.comments)) {
+                    if (isVersionCommentText(commentTextOf(stage.comments[key]))) delete stage.comments[key];
+                }
+                stage.comments[id] = commentObject(id, text, null);
+                console.info('[多版本导出] 已覆盖舞台上的版本注释', id, '多余', existingList.length - 1);
+                return true;
+            }
+
+            // 路线 1：工作区自己的注释接口
+            try {
+                if (typeof ws.createComment_ === 'function' && typeof ws.addTopComment === 'function') {
+                    const source = Function.prototype.toString.call(ws.createComment_);
+                    const match = source.match(/\(([^)]*)\)/);
+                    const names = match ? match[1].split(',').map(part => part.trim().split('=')[0].trim()).filter(Boolean) : [];
+                    const values = {
+                        id: VERSION_COMMENT_ID, blockId: null, x: 20, y: 20,
+                        width: 360, height: 130, minimized: false, text
+                    };
+                    const args = names.map(name => Object.prototype.hasOwnProperty.call(values, name) ? values[name] : undefined);
+                    const comment = ws.createComment_.apply(ws, args);
+                    if (comment) {
+                        if (typeof comment.setText === 'function') comment.setText(text);
+                        else comment.text = text;
+                        if (typeof comment.setXY === 'function') comment.setXY(20, 20);
+                        if (typeof comment.setSize === 'function') comment.setSize(360, 130);
+                        ws.addTopComment(comment);
+                        if (!stage.comments) stage.comments = {};
+                        stage.comments[VERSION_COMMENT_ID] = commentObject(VERSION_COMMENT_ID, text, null);
+                        console.info('[多版本导出] 已用 addTopComment 写入舞台注释', names);
+                        return true;
+                    }
+                }
+            } catch (error) {
+                console.warn('[多版本导出] addTopComment 失败，改用 XML', error);
+            }
+
+            // 路线 2：标准 <comment> XML
+            try {
+                const blockly = ctx.blockly || window.Blockly;
+                if (!blockly || !blockly.Xml || typeof blockly.Xml.textToDom !== 'function' ||
+                    typeof blockly.Xml.appendDomToWorkspace !== 'function') continue;
+                const xml = '<xml xmlns="https://developers.google.com/blockly/xml">' +
+                    '<comment pinned="true" x="20" y="20" h="130" w="360">' + escapeXml(text) + '</comment>' +
+                    '</xml>';
+                blockly.Xml.appendDomToWorkspace(blockly.Xml.textToDom(xml), ws);
+                const created = (ws.topComments_ || []).find(comment => {
+                    const value = comment && comment.text;
+                    const raw = value && typeof value.getText === 'function' ? value.getText() : value;
+                    const content = String(raw == null ? '' : raw);
+                    return content.includes('_mvconfig_') || content.includes('版本：');
+                });
+                if (created) {
+                    const newId = created.id || (typeof created.getId === 'function' ? created.getId() : VERSION_COMMENT_ID);
+                    if (!stage.comments) stage.comments = {};
+                    stage.comments[newId] = commentObject(newId, text, null);
+                }
+                console.info('[多版本导出] 已通过 Blockly XML 写入工作区注释', created && created.id);
+                return true;
+            } catch (error) {
+                console.warn('[多版本导出] Blockly XML 写入失败', error);
+            }
+        }
+        return false;
     }
 
     async function readProject(api) {
@@ -825,7 +1192,7 @@
                 onClick: () => ctx.openPanel('main', true)
             });
 
-            ctx.registerPanel('main', '多版本导出', host => {
+            function renderPanel(host) {
                 host.innerHTML = '';
 
                 const wrap = document.createElement('div');
@@ -894,7 +1261,7 @@
                 }
 
                 const readButton = button('从作品读取');
-                const writeButton = button('写回作品');
+                const writeButton = button('写回舞台注释');
                 const sourceRow = document.createElement('div');
                 sourceRow.style.cssText = 'display:flex;gap:8px;';
                 sourceRow.append(readButton, writeButton);
@@ -968,12 +1335,12 @@
                 readButton.addEventListener('click', () => {
                     const list = readVersionList(ctx);
                     if (!list) {
-                        setStatus('作品里没有列表变量 ' + LIST_VARIABLE + '。先点「写回作品」建一个。', true);
+                        setStatus('舞台上还没有版本注释。点「写回舞台注释」建一条。', true);
                         return;
                     }
                     state.versions = list.join(',');
                     versionsInput.value = state.versions;
-                    state.source = '作品变量 ' + LIST_VARIABLE;
+                    state.source = '舞台注释';
                     ctx.settings.set('versions', state.versions);
                     renderSource();
                     renderCurrent();
@@ -985,9 +1352,9 @@
                         const list = versionList();
                         if (!list.length) throw new Error('版本列表为空');
                         writeVersionList(ctx, list);
-                        state.source = '作品变量 ' + LIST_VARIABLE;
+                        state.source = '舞台注释';
                         renderSource();
-                        setStatus('已写入 ' + LIST_VARIABLE + '：' + list.join('、'));
+                        setStatus('已写入舞台注释：' + list.join('、'));
                     } catch (error) {
                         console.error('[多版本导出]', error);
                         setStatus(String(error && error.message ? error.message : error), true);
@@ -1092,13 +1459,15 @@
                 if (fromProject && fromProject.length) {
                     state.versions = fromProject.join(',');
                     versionsInput.value = state.versions;
-                    state.source = '作品变量 ' + LIST_VARIABLE;
+                    state.source = '舞台注释';
                 }
                 renderSource();
                 renderCurrent();
                 renderExtensionState();
                 return () => {};
-            });
+            }
+
+            ctx.registerPanel('main', '多版本导出', renderPanel);
 
             // 开关默认开着：插件装上后自动加载扩展。
             // 插件 setup 往往早于编辑器就绪，第一次多半加载不了，所以带退避重试。
