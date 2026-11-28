@@ -623,7 +623,7 @@
     const VERSION_VARIABLE = '__当前版本';
     const LIST_VARIABLE = '__版本';
     const EXTENSION_ID = 'multiVersion';
-    const DEFAULT_EXTENSION_URL = 'https://y-yzbt.github.io/gandi3-ext/extension.js';
+    const DEFAULT_EXTENSION_URL = 'https://y-yzbt.github.io/gandi3-ext/multiversion/extension.js';
     const encoder = new TextEncoder();
 
     function download(bytes, filename) {
